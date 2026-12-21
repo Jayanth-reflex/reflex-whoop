@@ -33,7 +33,24 @@ DB_PATH = Path(
 ROW_CAP = 500
 QUERY_TIMEOUT_SECONDS = 5
 
-mcp = MCPServer("reflexwhoop")
+INSTRUCTIONS = """\
+One person's WHOOP history and band recordings, from an export snapshot. It is as
+fresh as the last export, so check the latest day before saying "today" or "last night".
+
+- Start with `daily_summary` for a day or range and `trend` for one metric over time.
+  Use `query` only for what the other tools don't cover, after `schema`.
+- A `day` is the UTC date a WHOOP cycle started, often the evening before the morning
+  its recovery belongs to.
+- `_milli` durations are milliseconds and HRV `_milli` is milliseconds between beats.
+  Temperatures are Celsius, energy is kilojoules, and epoch columns are UTC seconds.
+- NULL means not measured. Say so; never fill it in or treat it as zero.
+- Judge a reading against this person's own baseline and z-score, not a population norm.
+- `sleep_debt_milli` is WHOOP's capped term, not debt owed, and `readiness_score` is
+  built on it, so don't lean on either.
+- Correlations are one person's data: suggestive, not causal. This is not medical advice.
+"""
+
+mcp = MCPServer("reflexwhoop", instructions=INSTRUCTIONS)
 
 _DISALLOWED = re.compile(
     r"\b(insert|update|delete|drop|alter|attach|detach|vacuum|pragma|create|replace|reindex)\b",
@@ -223,13 +240,14 @@ def ble_sessions() -> list[dict[str, Any]]:
 def hrv_session(session_id: str) -> dict[str, Any] | None:
     """One BLE session's derived metrics.
 
-    Note on what is and isn't available: the RR-derived HRV suite (rmssd_milli,
-    sdnn_milli, pnn50_pct, dfa_alpha1, rr_artifact_rejection_pct) and
-    respiratory_rate all require a beat-to-beat RR interval channel, which the
-    Gen 5 BLE reverse-engineering has not produced a confirmed decoder for.
-    They are NULL for every session and will stay NULL until it does — that is
-    an honest absence, not a computation failure. The HR summary and decode
-    coverage fields below are real."""
+    `rmssd_milli` is HRV from the band's own beat intervals: the mean RMSSD of
+    five-minute windows over the whole session, day and night together. WHOOP's
+    `hrv_rmssd_milli` covers sleep only and is computed differently, so never
+    compare the two as if they were one series. It is NULL when a session holds
+    too few clean beats, and `rr_artifact_rejection_pct` says how many were
+    dropped. `sdnn_milli`, `pnn50_pct`, `dfa_alpha1` and `respiratory_rate` are
+    NULL for every session: nothing the band sends has been confirmed to
+    support them."""
     conn = _connect()
     try:
         row = conn.execute(

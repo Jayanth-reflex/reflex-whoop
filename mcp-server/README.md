@@ -39,7 +39,7 @@ isn't at the default path.
 | `workouts(sport?, start?, end?)` | workouts with zone durations |
 | `ble_sessions()` | band recordings, newest first, with decode coverage and `signal_quality` |
 | `ble_heart_rate(session_id)` | one recording's per-minute heart rate |
-| `hrv_session(session_id)` | one recording's derived metrics; the RR-based HRV columns are `NULL` until an RR channel is decoded |
+| `hrv_session(session_id)` | one recording's derived metrics; `rmssd_milli` is HRV from the band's beat intervals, and the other HRV columns are always `NULL` |
 
 Caveats the tools also state: `sleep_debt_milli` is WHOOP's capped debt term, not debt
 owed, and `readiness_score` is built on it
