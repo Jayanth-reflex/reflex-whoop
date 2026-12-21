@@ -21,3 +21,7 @@ Secrets.plist
 
 # Your Apple developer team and any bundle ID override — see Config/Signing.xcconfig.
 Config/Signing.local.xcconfig
+
+# Local only: design work includes real recordings, and the skills are other people's
+/design/
+/.claude/
