@@ -104,6 +104,27 @@ final class DatabaseTests: XCTestCase {
         XCTAssertNotNil(compactedAt)
     }
 
+    /// v5 asks for each WHOOP collection's history once more, to fill any gap an earlier
+    /// version left. It touches the sync bookkeeping only.
+    func testUpgradingWalksWhoopHistoryAgain() throws {
+        let queue = try DatabaseQueue()
+        try Migrator.makeMigrator().migrate(queue, upTo: "v4_inbox_indexes_for_lookups")
+        try queue.write { db in
+            for resource in ["cycle", "sleep"] {
+                try db.execute(
+                    sql: "INSERT INTO sync_state (resource, last_synced_at, last_cursor, backfill_complete) VALUES (?, 5, NULL, 1)",
+                    arguments: [resource]
+                )
+            }
+        }
+
+        try Migrator.makeMigrator().migrate(queue)
+
+        try queue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_state WHERE backfill_complete = 0"), 2)
+        }
+    }
+
     func testOnDiskByteCountCoversTheStore() throws {
         let db = try TestSupport.makeDatabase()
         let mainFileSize = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: db.path)[.size] as? NSNumber).int64Value

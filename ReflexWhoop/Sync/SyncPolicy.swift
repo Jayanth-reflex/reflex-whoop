@@ -25,4 +25,10 @@ enum SyncPolicy {
     /// Content-hash change detection (`RecordDAO`) makes this overlap nearly free:
     /// unchanged records are a hash comparison, not a write.
     static let rescoreLookback: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Where an incremental pull starts: the lookback before the last sync, not before
+    /// now, so a break longer than the lookback leaves no hole.
+    static func incrementalStart(lastSyncedAt: Date?, now: Date) -> Date {
+        min(lastSyncedAt ?? now, now).addingTimeInterval(-rescoreLookback)
+    }
 }

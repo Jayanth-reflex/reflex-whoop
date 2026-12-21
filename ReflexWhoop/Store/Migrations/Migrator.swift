@@ -77,6 +77,13 @@ enum Migrator {
             try db.execute(sql: "CREATE INDEX idx_inbox_received ON ingest_inbox(received_at)")
         }
 
+        // Incremental syncs used to reach back seven days from now, so a longer break
+        // left a hole nothing would fill. Walking each history once more fills it: about
+        // twenty requests, and records that haven't changed aren't rewritten.
+        migrator.registerMigration("v5_refill_whoop_history") { db in
+            try db.execute(sql: "UPDATE sync_state SET backfill_complete = 0, last_cursor = NULL WHERE backfill_complete = 1")
+        }
+
         return migrator
     }
 
@@ -98,7 +105,7 @@ enum Migrator {
         }
     }
 
-    static let latestMigrationName = "v4_inbox_indexes_for_lookups"
+    static let latestMigrationName = "v5_refill_whoop_history"
 
     // MARK: - Layer 1: Inbox (append-only, lossless, source-agnostic)
 

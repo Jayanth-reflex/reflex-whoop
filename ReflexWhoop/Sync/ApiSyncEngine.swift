@@ -116,7 +116,7 @@ struct ApiSyncEngine {
 
     private func incrementalSync(_ entry: (resource: String, kind: String, singleKind: String, fetchPage: (WhoopClient, String?, Date?, Date?) async throws -> Data)) async throws -> Int {
         var requests = 0
-        let start = Date().addingTimeInterval(-SyncPolicy.rescoreLookback)
+        let start = SyncPolicy.incrementalStart(lastSyncedAt: try await lastSyncedAt(entry.resource), now: Date())
         var cursor: String?
 
         while true {
