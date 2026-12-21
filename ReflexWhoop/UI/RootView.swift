@@ -39,6 +39,9 @@ struct RootView: View {
             await container.normalizeBleIfNeeded()
             await container.syncIfDueOnForeground()
         }
+        .onChange(of: scenePhase, initial: true) {
+            container.isOnScreen = scenePhase != .background
+        }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:

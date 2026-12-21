@@ -2,7 +2,7 @@ import Foundation
 import BackgroundTasks
 import os
 
-/// Runs `Database.compact()` in a `BGProcessingTask` that waits for the phone to be on
+/// Re-reads recordings an older decoder produced, then runs `Database.compact()`, in a `BGProcessingTask` that waits for the phone to be on
 /// power. The first compaction is a full VACUUM: it rewrites the whole file and blocks
 /// the database while it runs, which on launch would stall the app for seconds and risk
 /// the launch watchdog. On the charger, usually overnight, it costs nothing anyone sees.
@@ -44,6 +44,8 @@ enum DatabaseMaintenance {
         schedule()
         let work = Task.detached(priority: .background) {
             do {
+                // Before compacting, which then reclaims the chunks this replaces.
+                try BleNormalizer.upgradeOutdated(database.dbPool)
                 try await database.compact()
                 task.setTaskCompleted(success: true)
             } catch {

@@ -46,6 +46,9 @@ window. Last-install time, backups and logs live under
 `~/Library/Application Support/ReflexWhoop` and `~/Library/Logs/ReflexWhoop`, outside
 the repository — the generated plist holds a local path, so it isn't committed either.
 
+It installs a Release build. Reading the longest recording back took 23.6 s of CPU in
+Debug and 3.6 s in Release, and this build records all day.
+
 A rebuild doesn't necessarily carry a new profile: Xcode reuses a cached one while it
 is valid, so a refresh on day five could install a build that still lapses on day
 seven. The script reads the profile it just embedded, and if that won't outlast the
@@ -260,25 +263,61 @@ converting both ends, so Fahrenheit's 32° offset cancels.
 
 ## Band
 
-### The undecoded-inbox queries name their index
+### The inbox queries name their index
 
-The inbox grows by hundreds of thousands of band frames and only a handful are ever
-undecoded, which is what `idx_inbox_undecoded` is for. SQLite keeps no statistics
-here, so for `source = ? AND decoded_at IS NULL` it picks `idx_inbox_source_kind`
-instead — and `source = 'ble'` is nearly every row. `BleNormalizer.processPending`
-asks once per session, inside its write transaction: on the phone, 873k rows and 61
-sessions made that 5.4 s on a Mac and a sustained full core on the iPhone, until iOS
-killed the app for CPU use (`cpu_resource_fatal`, twice). With the index it is 4 ms.
-The write lock it held meant sync and recording writes were queued behind it too.
+The inbox holds nearly a million band frames and only a handful are ever undecoded,
+which is what `idx_inbox_pending` is for. SQLite keeps no statistics here, so it can
+prefer a path that walks nearly every row: that once held a full core until iOS killed
+the app for CPU use (`cpu_resource_fatal`, twice). The queries say `INDEXED BY` rather
+than nudging the planner: SQLite's own guidance is that it exists to make a plan change
+fail loudly. `BleNormalizerTests.testInboxQueriesSeekTheirIndexes` asserts each plan.
 
-`BleNormalizerTests.testUndecodedQueriesSeekTheUndecodedIndex` asserts the plan.
-Both queries say `INDEXED BY idx_inbox_undecoded` rather than nudging the planner:
-SQLite's own guidance is that `INDEXED BY` exists to make a plan change fail loudly,
-and a silent fallback to walking the table is the one outcome to rule out.
+### Reading a recording back streams it, off the main actor
 
-`normalize` still reads a dirty session's rows by `received_at`, which has no index;
-it runs once per session with new frames, about 75 ms today. Indexing it needs a new
-migration.
+Every launch and every stop re-reads any session with new frames, whole, because
+`ChunkStore` overwrites a bucket rather than merging into it. For the longest recording
+(143,000 frames, 21 hours) that took 3.6 s of a Mac core and 69 MB, and on stop it ran on
+the main actor. It now takes 1.5 s and 14 MB, measured on a copy of the phone's database:
+
+- Rows come from a cursor in `idx_inbox_received` order. `ORDER BY seq` made SQLite sort
+  the session, payloads included, in memory before returning the first row.
+- Only undecoded rows are marked, in one statement. Marking the whole session again
+  rewrote every one of its rows each time a frame was added.
+- CRC-32 uses a table instead of eight steps a byte.
+- Each session is its own transaction, so a live recording can write between them.
+
+### The live chart keeps a reading every five seconds
+
+The band sends about one reading a second and the chart holds 20 minutes, so each reading
+laid out some 2,400 marks again, even with the app in the background on the Band tab. At
+150 points tall the difference between 1,200 and 240 readings can't be seen. The current
+number is its own view, so it can change every second without touching the chart.
+
+### The recorder updates the screen only while someone can see it
+
+SwiftUI lays out changed views even when the app is in the background. Left on the Band
+tab, the app spent 4% of a core there around the clock, because each frame changed a count
+that screen read. `SpikeRecorder` counts into a private `BandSignal` and copies it to the
+observed one every five seconds, and only while the app is on screen. The session row in
+the database is written from the private count, so it is always exact.
+
+The current heart rate doesn't animate either. iOS draws `.numericText` digits with a blur
+on the CPU, and at this size, a reading a second, that took 36% of a core on an iPhone 14.
+
+### Motion and optical streams are not requested
+
+Each connection used to ask for them. In 958,000 frames recorded since, the band sent no
+motion or optical packet, so the requests could only cost it battery. Beat intervals don't
+depend on them: thousands arrived before the first such request was ever sent. The opcodes
+stay on the allowlist, which says what is safe to send, not what is sent.
+
+### HRV from the band is its own figure
+
+`session_metrics.rmssd_milli` comes from `BeatVariability`, over a whole recording. On the
+four nights where band records covered at least 90% of WHOOP's sleep window, the same
+calculation limited to sleep put the nights in the same order as WHOOP's figure but read
+about 13% lower. Four nights is too few to correct for, and a
+correction would be made up, so the two are never merged: `daily_metrics` keeps WHOOP's.
 
 ### Recording from the band is one setting
 

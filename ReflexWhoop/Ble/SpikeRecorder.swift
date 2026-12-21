@@ -18,21 +18,25 @@ final class SpikeRecorder {
 
     private(set) var sessionID: String?
     private(set) var sessionStartedAt: Date?
-    private(set) var frameCount = 0
-    private(set) var byteCount = 0
-    private(set) var reassembledFrameCount = 0
-    private(set) var validCrcFrameCount = 0
-    /// Per `RealtimeHRDecoder` / docs/PROTOCOL-GEN5.md — the one sensor field
-    /// confirmed so far. `nil` until a `0x28` record has actually arrived.
+    /// The current heart rate, per `RealtimeHRDecoder` / docs/PROTOCOL-GEN5.md. `nil`
+    /// until a `0x28` record has arrived. Changes as readings do, while on screen.
     private(set) var lastHeartRateBpm: UInt8?
-    /// Heart-rate records decoded this session.
-    private(set) var heartRateReadingCount = 0
-    /// The last 20 minutes of decoded heart rate, for the live chart.
-    private(set) var recentHeartRate = HeartRateWindow(span: 20 * 60)
-    /// Frame count per inner packet_type, across every CRC-valid frame this
-    /// session — the "is this channel producing anything at all" diagnostic
-    /// for IMU/R10/R21/r22, none of which have a confirmed decoder yet.
-    private(set) var packetTypeCounts = PacketTypeCounts()
+    /// This session so far, for screens: up to `displayInterval` old, and not updated at
+    /// all while the app is off screen. `received` is the true count.
+    private(set) var signal = BandSignal()
+
+    /// Whether anyone can see the app. SwiftUI lays out changes even in the background,
+    /// and recording runs there all day, so readings reach the screen only while this is
+    /// true. Recording itself is unaffected.
+    @ObservationIgnored var isOnScreen = false {
+        didSet { if isOnScreen, !oldValue { updateDisplay() } }
+    }
+
+    @ObservationIgnored private var received = BandSignal()
+    @ObservationIgnored private var latestBpm: UInt8?
+    @ObservationIgnored private var displayedAt: Date?
+    private static let displayInterval: TimeInterval = 5
+
     /// Raw strings pulled from `fd4b0007`'s CBOR payload — see
     /// `DeviceMetadataDecoder`. Deduplicated in arrival order.
     private(set) var deviceMetadataStrings: [String] = []
@@ -92,10 +96,9 @@ final class SpikeRecorder {
     func startSession(mode: String = "spike_hr_imu_optical", restoreState: Bool = false) throws {
         let id = UUID().uuidString
         let now = Date()
-        // Channels this session *intends* to enable via beginSafeCommandSequence
-        // — not a claim about what was actually decoded (docs/PROTOCOL-GEN5.md
-        // has confirmed only "hr" so far).
-        let channelsJSON = #"["hr","imu","optical"]"#
+        // What beginSafeCommandSequence asks the band for, not a claim about what
+        // was decoded. Beat intervals arrive unasked, so they aren't listed.
+        let channelsJSON = #"["hr"]"#
         try dbPool.write { db in
             try db.execute(
                 sql: """
@@ -107,13 +110,9 @@ final class SpikeRecorder {
         }
         sessionID = id
         sessionStartedAt = now
-        heartRateReadingCount = 0
-        frameCount = 0
-        byteCount = 0
-        reassembledFrameCount = 0
-        validCrcFrameCount = 0
-        recentHeartRate = HeartRateWindow(span: recentHeartRate.span)
-        packetTypeCounts = PacketTypeCounts()
+        received = BandSignal()
+        signal = received
+        displayedAt = nil
         deviceMetadataStrings = []
         lastR10Candidate = nil
         hrCrossCheckDiffBpm = nil
@@ -126,8 +125,8 @@ final class SpikeRecorder {
 
     func stopSession(reason: String = "user_stopped") {
         guard let id = sessionID else { return }
-        let frameCount = frameCount
-        let byteCount = byteCount
+        let frameCount = received.frameCount
+        let byteCount = received.byteCount
         let dbPool = dbPool
         let endedAt = Int64(Date().timeIntervalSince1970)
         inbox.flush()
@@ -150,7 +149,11 @@ final class SpikeRecorder {
             // ends, rather than sitting as undecoded bytes until something else
             // happens to run. Ordered after the UPDATE above because the
             // normalizer reads `ended_at` to bound the session's frame window.
-            _ = try? BleNormalizer.processPending(dbPool)
+            // Detached because this Task is on the main actor and a long session
+            // takes seconds to read.
+            await Task.detached(priority: .utility) {
+                _ = try? BleNormalizer.processPending(dbPool)
+            }.value
         }
         connection.disconnect()
         sessionID = nil
@@ -159,12 +162,13 @@ final class SpikeRecorder {
 
     /// Sends the safe, read-only-plus-live-stream sequence from docs/PROTOCOL-GEN5.md's
     /// "Safety rails" allowlist: identity/battery first (to validate the envelope
-    /// round-trips before trusting anything else), then the realtime toggles —
-    /// HR, IMU, and optical (R21, the only source of true respiratory rate),
-    /// all opcodes from the allowlist's live-only set. Called once from the UI
-    /// when `connectionState == .ready`; harmless to call again, it's idempotent.
+    /// round-trips before trusting anything else), then realtime heart rate. Runs on
+    /// every connection; harmless to call again, it's idempotent.
     ///
-    /// Sequential and awaited, not fire-and-forget: sending all seven commands
+    /// It used to ask for the motion and optical streams too. Across 958,000 frames the
+    /// band never sent one, so the requests could only cost it battery.
+    ///
+    /// Sequential and awaited, not fire-and-forget: sending the commands
     /// back-to-back with no wait lost the first two (HELLO, battery) in a real
     /// session — see `BandConnection.send`'s doc comment and
     /// docs/PROTOCOL-GEN5.md's "session 3". `commandResults` records which
@@ -177,19 +181,14 @@ final class SpikeRecorder {
         commandResults = []
         // getHelloHarvard/getBatteryLevel have never once gotten a response in
         // 6 sessions and 1327 command-response frames (docs/PROTOCOL-GEN5.md,
-        // "session 5") — every one of the 5 opcodes below that DOES get
-        // answered every time is sent with a 1-byte body; these two were the
-        // only ones sent with an empty body. Testing the hypothesis that an
+        // "session 5") — every opcode that DOES get answered was sent with a
+        // 1-byte body; these two were the only ones sent with an empty body. Testing the hypothesis that an
         // empty-body command is silently dropped by sending a harmless 0x00
         // byte instead of Data().
         let sequence: [(String, Ble.AllowedOpcode, Data)] = [
             ("getHelloHarvard", .getHelloHarvard, Data([0x00])),
             ("getBatteryLevel", .getBatteryLevel, Data([0x00])),
             ("toggleRealtimeHR", .toggleRealtimeHR, Data([0x01])),
-            ("sendR10R11Realtime", .sendR10R11Realtime, Data([0x01])),
-            ("toggleImuMode", .toggleImuMode, Data([0x01])),
-            ("enableOpticalData", .enableOpticalData, Data([0x01])),
-            ("toggleOpticalMode", .toggleOpticalMode, Data([0x01])),
         ]
         for (name, opcode, body) in sequence {
             do {
@@ -210,8 +209,8 @@ final class SpikeRecorder {
         if let last = lastWatermarkAt, now.timeIntervalSince(last) < Self.watermarkInterval { return }
         lastWatermarkAt = now
 
-        let frameCount = frameCount
-        let byteCount = byteCount
+        let frameCount = received.frameCount
+        let byteCount = received.byteCount
         let droppedCount = droppedFrameCount
         let dbPool = dbPool
         Task {
@@ -235,9 +234,25 @@ final class SpikeRecorder {
         inbox.flush()
     }
 
+    /// Shows the latest heart rate and brings `signal` up to date.
+    private func updateDisplay() {
+        if lastHeartRateBpm != latestBpm { lastHeartRateBpm = latestBpm }
+        signal = received
+    }
+
+    private func updateDisplayIfDue(now: Date) {
+        guard isOnScreen else { return }
+        if let displayedAt, now.timeIntervalSince(displayedAt) < Self.displayInterval {
+            if lastHeartRateBpm != latestBpm { lastHeartRateBpm = latestBpm }
+            return
+        }
+        displayedAt = now
+        updateDisplay()
+    }
+
     private func handleRawFrame(characteristic: CBUUID, data: Data, receivedAt: Date) {
-        frameCount += 1
-        byteCount += data.count
+        received.frameCount += 1
+        received.byteCount += data.count
         persistWatermarkIfDue(now: receivedAt)
 
         // Inbox-first: every frame is queued for the inbox unconditionally, before
@@ -257,26 +272,28 @@ final class SpikeRecorder {
         }
 
         for frame in reassembler.feed(data) {
-            reassembledFrameCount += 1
+            received.reassembledFrameCount += 1
             guard frame.headerCrcValid, frame.trailerCrcValid else { continue }
-            validCrcFrameCount += 1
+            received.validCrcFrameCount += 1
             if let packetType = frame.inner.first {
-                packetTypeCounts.record(packetType)
+                received.packetTypeCounts.record(packetType)
             }
             if let bpm = RealtimeHRDecoder.heartRateBpm(inner: frame.inner) {
-                lastHeartRateBpm = bpm
-                heartRateReadingCount += 1
-                recentHeartRate.append(bpm: Int(bpm), at: receivedAt)
+                latestBpm = bpm
+                received.heartRateReadingCount += 1
+                received.recentHeartRate.append(bpm: Int(bpm), at: receivedAt)
                 if let candidate = lastR10Candidate {
                     hrCrossCheckDiffBpm = Int(bpm) - Int(candidate.candidateHrBpm)
                 }
             }
+            if SensorRecordDecoder.decode(inner: frame.inner) != nil { received.sensorRecordCount += 1 }
             if let candidate = R10Decoder.decode(inner: frame.inner) {
                 lastR10Candidate = candidate
-                if let bpm = lastHeartRateBpm {
+                if let bpm = latestBpm {
                     hrCrossCheckDiffBpm = Int(bpm) - Int(candidate.candidateHrBpm)
                 }
             }
         }
+        updateDisplayIfDue(now: receivedAt)
     }
 }

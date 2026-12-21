@@ -50,6 +50,8 @@ final class BleNormalizerTests: XCTestCase {
         let queries: [(sql: String, arguments: StatementArguments, index: String)] = [
             (BleNormalizer.undecodedInWindowSQL, ["ble", 0, Int64.max], "idx_inbox_pending"),
             (BleNormalizer.undecodedSQL, ["ble"], "idx_inbox_pending"),
+            (BleNormalizer.pendingRangeSQL, ["ble"], "idx_inbox_pending"),
+            (BleNormalizer.markWindowDecodedSQL, [0, 1, "ble", 0, Int64.max], "idx_inbox_pending"),
             (IngestInbox.undecodedSQL, ["api", 500], "idx_inbox_pending"),
             // A session's frames, read on every launch and session end: without an
             // index on time this is a scan of the whole inbox, growing every day.
@@ -208,6 +210,79 @@ final class BleNormalizerTests: XCTestCase {
         try database.dbPool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ingest_inbox WHERE decoded_at IS NULL"), 0)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ingest_inbox"), 1, "the bytes are kept")
+        }
+    }
+
+    /// A recording can hold well over 100,000 frames. Reading them in index order lets
+    /// SQLite hand them over one at a time; any other order makes it sort the whole
+    /// session, payloads included, in memory first.
+    func testSessionFramesStreamWithoutASort() throws {
+        let plan = try database.dbPool.read { db in
+            try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + BleNormalizer.windowFramesSQL, arguments: ["ble", 0, Int64.max])
+                .map { $0["detail"] as String }.joined(separator: " / ")
+        }
+        XCTAssertFalse(plan.contains("TEMP B-TREE"), plan)
+    }
+
+    /// Each inbox row is marked once. Rewriting the marks of a whole session because one
+    /// more frame arrived is what made every launch cost thousands of page writes.
+    func testALaterPassDoesNotRewriteRowsAlreadyRead() throws {
+        try insertSession(id: "s1", start: 1000, end: 1100)
+        try appendFrame(hrFrame(bpm: 60), at: 1000)
+        try BleNormalizer.processPending(database.dbPool)
+        try database.dbPool.write { try $0.execute(sql: "UPDATE ingest_inbox SET decoded_at = 1") }
+        try appendFrame(hrFrame(bpm: 80), at: 1001)
+
+        try BleNormalizer.processPending(database.dbPool)
+
+        try database.dbPool.read { db in
+            XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT decoded_at FROM ingest_inbox ORDER BY seq LIMIT 1"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ingest_inbox WHERE decoded_at IS NULL"), 0)
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT hr_mean FROM session_metrics"), 70, "still the whole session")
+        }
+    }
+
+    private func appendBeats(_ count: Int, receivedAt: Int64, recordedFrom: Int64) throws {
+        try database.dbPool.write { db in
+            for i in 0..<count {
+                let inner = TestSupport.sensorRecord(at: UInt32(recordedFrom) + UInt32(i), bpm: 60, intervals: [i.isMultiple(of: 2) ? 1000 : 1040])
+                try IngestInbox.append(
+                    db, source: .ble, kind: "fd4b0005", payload: Gen5Envelope.encode(field: 1, inner: inner),
+                    receivedAt: Date(timeIntervalSince1970: TimeInterval(receivedAt))
+                )
+            }
+        }
+    }
+
+    /// Sensor records arrive minutes late and in bursts, and the band can send one twice,
+    /// so beats are placed by the time inside the record and each record counts once.
+    func testBeatIntervalsGiveHrvFromTheRecordsOwnTimes() throws {
+        try insertSession(id: "s1", start: 5000, end: 9000)
+        try appendBeats(1200, receivedAt: 6000, recordedFrom: 4000)
+        try appendBeats(1200, receivedAt: 6001, recordedFrom: 4000)
+
+        let stats = try BleNormalizer.processPending(database.dbPool)
+
+        XCTAssertEqual(stats.framesUnmapped, 0)
+        try database.dbPool.read { db in
+            XCTAssertEqual(try XCTUnwrap(Double.fetchOne(db, sql: "SELECT rmssd_milli FROM session_metrics")), 40, accuracy: 0.001)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT SUM(sample_count) FROM ts_chunk WHERE channel = 'rr'"), 1200)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ts_chunk WHERE channel = 'hr'"), 0, "live heart rate comes from its own packet")
+        }
+    }
+
+    func testOnlySessionsReadByAnOlderDecoderAreUpgraded() throws {
+        try insertSession(id: "old", start: 1000, end: 1100)
+        try insertSession(id: "new", start: 2000, end: 2100)
+        try appendFrame(hrFrame(bpm: 70), at: 1000)
+        try appendFrame(hrFrame(bpm: 70), at: 2000)
+        try BleNormalizer.processPending(database.dbPool)
+        try database.dbPool.write { try $0.execute(sql: "UPDATE session_metrics SET algo_version = 1, hr_mean = NULL WHERE session_id = 'old'") }
+
+        XCTAssertEqual(try BleNormalizer.upgradeOutdated(database.dbPool).sessionsProcessed, 1)
+        XCTAssertEqual(try BleNormalizer.upgradeOutdated(database.dbPool).sessionsProcessed, 0)
+        try database.dbPool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT hr_mean FROM session_metrics WHERE session_id = 'old'"), 70)
         }
     }
 }

@@ -12,21 +12,23 @@ import GRDB
 /// everything from them whenever a decoder improves.
 ///
 /// **Only confirmed decodes emit rows.** Today that is realtime heart rate
-/// (`0x28`, `RealtimeHRDecoder`). Frames whose packet type has no confirmed
+/// (`0x28`, `RealtimeHRDecoder`) and beat intervals (`0x2F`, `SensorRecordDecoder`). Frames whose packet type has no confirmed
 /// decoder are counted as `unmapped` and otherwise ignored — never guessed at,
 /// per docs/PROTOCOL-GEN5.md's "only decode a field once captured frames confirm it."
 /// Those counts are the point of `session_metrics.unmapped_frame_count`: they
 /// are how firmware drift announces itself (S6).
 enum BleNormalizer {
-    /// Bump when a decoder changes what bytes mean. Existing rows are not
-    /// replayed automatically — call `replay` deliberately.
-    static let decoderVersion = 1
-    static let algoVersion = 1
+    /// Bump both when a decoder changes what bytes mean. `upgradeOutdated` then re-reads
+    /// the sessions an older version produced, while the phone charges.
+    static let decoderVersion = 2
+    static let algoVersion = 2
 
     /// Channel names are the neutral contract: a source-agnostic label, not a
     /// WHOOP packet type. A future sensor emitting heart rate writes `"hr"` too.
     enum Channel {
         static let heartRate = "hr"
+        /// Milliseconds between successive beats.
+        static let beatInterval = "rr"
     }
 
     struct Stats: Equatable {
@@ -36,6 +38,15 @@ enum BleNormalizer {
         var framesCorrupt = 0
         var samplesWritten = 0
         var orphanRows = 0
+
+        mutating func add(_ other: Stats) {
+            sessionsProcessed += other.sessionsProcessed
+            framesDecoded += other.framesDecoded
+            framesUnmapped += other.framesUnmapped
+            framesCorrupt += other.framesCorrupt
+            samplesWritten += other.samplesWritten
+            orphanRows += other.orphanRows
+        }
     }
 
     /// Normalizes every session that has at least one undecoded inbox row.
@@ -46,46 +57,61 @@ enum BleNormalizer {
     /// bucket wholesale rather than merging into it, so a session split across
     /// two partial passes would otherwise lose the earlier pass's samples from
     /// any bucket both passes touched.
+    ///
+    /// Synchronous and slow for a long session, so never call it from the main actor.
+    /// Each session is its own transaction, which lets a live recording write between them.
     @discardableResult
     static func processPending(_ dbPool: DatabasePool) throws -> Stats {
         var stats = Stats()
-        try dbPool.write { db in
-            let windows = try sessionWindows(db)
+        let windows = try dbPool.read { db -> [SessionWindow] in
+            guard let pending = try pendingRange(db) else { return [] }
+            // With a long recording waiting, probing every past session would walk all
+            // of its rows once per session. Only sessions that overlap it can match.
+            return try sessionWindows(db)
+                .filter { $0.start <= pending.upperBound && $0.end >= pending.lowerBound }
+                .filter { try hasUndecodedRows(db, window: $0) }
+        }
+        for window in windows {
+            stats.add(try dbPool.write { try normalize($0, window: window) })
+        }
 
-            for window in windows {
-                guard try hasUndecodedRows(db, window: window) else { continue }
-                let sessionStats = try normalize(db, window: window)
-                stats.sessionsProcessed += 1
-                stats.framesDecoded += sessionStats.framesDecoded
-                stats.framesUnmapped += sessionStats.framesUnmapped
-                stats.framesCorrupt += sessionStats.framesCorrupt
-                stats.samplesWritten += sessionStats.samplesWritten
-            }
-
-            // Frames that fall inside no session's window — received before the
-            // first session row existed, or after one was closed. Marked decoded
-            // so they don't re-scan forever; the bytes stay in the inbox.
-            stats.orphanRows = try markOrphansDecoded(db, windows: windows)
+        // Frames that fall inside no session's window — received before the
+        // first session row existed, or after one was closed. Marked decoded
+        // so they don't re-scan forever; the bytes stay in the inbox.
+        stats.orphanRows = try dbPool.write { db in
+            try markOrphansDecoded(db, windows: sessionWindows(db))
         }
         return stats
     }
 
-    /// Clears the decoded marks and the derived rows for every BLE session, so
-    /// the next `processPending` re-derives everything from the inbox bytes.
-    /// Deliberately explicit — this is the operation that makes a decoder fix
-    /// retroactive, and it rewrites every chunk it touches.
+    /// Re-derives every BLE session from the inbox bytes. Deliberately explicit: it
+    /// rewrites every chunk. Each session replaces its own rows in one transaction, so
+    /// stopping part-way leaves the rest as they were instead of empty.
     @discardableResult
     static func replay(_ dbPool: DatabasePool) throws -> Stats {
-        try dbPool.write { db in
-            try db.execute(sql: "DELETE FROM session_metrics")
-            try db.execute(sql: "DELETE FROM ts_chunk")
-            try db.execute(sql: "DELETE FROM ts_rollup_minute")
-            try db.execute(
-                sql: "UPDATE ingest_inbox SET decoded_at = NULL, decoder_version = NULL WHERE source = ?",
-                arguments: [IngestInbox.Source.ble.rawValue]
+        try normalizeAll(dbPool, windows: dbPool.read(sessionWindows))
+    }
+
+    /// Re-derives only the sessions an older decoder produced, which is how a new decoder
+    /// reaches recordings already in the archive. Picks up where it left off if cancelled.
+    @discardableResult
+    static func upgradeOutdated(_ dbPool: DatabasePool) throws -> Stats {
+        let windows = try dbPool.read { db in
+            let outdated = try String.fetchSet(
+                db, sql: "SELECT session_id FROM session_metrics WHERE algo_version < ?", arguments: [algoVersion]
             )
+            return try sessionWindows(db).filter { outdated.contains($0.id) }
         }
-        return try processPending(dbPool)
+        return try normalizeAll(dbPool, windows: windows)
+    }
+
+    private static func normalizeAll(_ dbPool: DatabasePool, windows: [SessionWindow]) throws -> Stats {
+        var stats = Stats()
+        for window in windows {
+            try Task.checkCancellation()
+            stats.add(try dbPool.write { try normalize($0, window: window) })
+        }
+        return stats
     }
 
     // MARK: - Session windows
@@ -119,7 +145,7 @@ enum BleNormalizer {
         }
     }
 
-    // Both undecoded queries name their index. The inbox is hundreds of thousands of
+    // The undecoded queries name their index. The inbox is hundreds of thousands of
     // BLE rows with a handful undecoded, and SQLite, holding no statistics, once
     // answered `source = ?` from a `(source, kind)` index instead — a walk of nearly the
     // whole table. `hasUndecodedRows` runs once per session inside `processPending`'s write
@@ -131,7 +157,19 @@ enum BleNormalizer {
     // prepare and the tests say so, instead of the app quietly walking the table again.
 
     static let undecodedInWindowSQL = """
-        SELECT COUNT(*) FROM ingest_inbox INDEXED BY idx_inbox_pending
+        SELECT EXISTS (
+            SELECT 1 FROM ingest_inbox INDEXED BY idx_inbox_pending
+            WHERE source = ? AND decoded_at IS NULL AND received_at >= ? AND received_at <= ?
+        )
+        """
+
+    static let pendingRangeSQL = """
+        SELECT MIN(received_at) AS first, MAX(received_at) AS last FROM ingest_inbox INDEXED BY idx_inbox_pending
+        WHERE source = ? AND decoded_at IS NULL
+        """
+
+    static let markWindowDecodedSQL = """
+        UPDATE ingest_inbox INDEXED BY idx_inbox_pending SET decoded_at = ?, decoder_version = ?
         WHERE source = ? AND decoded_at IS NULL AND received_at >= ? AND received_at <= ?
         """
 
@@ -141,11 +179,18 @@ enum BleNormalizer {
         """
 
     private static func hasUndecodedRows(_ db: GRDB.Database, window: SessionWindow) throws -> Bool {
-        try Int.fetchOne(
+        try Bool.fetchOne(
             db,
             sql: undecodedInWindowSQL,
             arguments: [IngestInbox.Source.ble.rawValue, window.start, window.end]
-        ) ?? 0 > 0
+        ) ?? false
+    }
+
+    /// When the undecoded frames arrived, or `nil` when there are none.
+    private static func pendingRange(_ db: GRDB.Database) throws -> ClosedRange<Int64>? {
+        let row = try Row.fetchOne(db, sql: pendingRangeSQL, arguments: [IngestInbox.Source.ble.rawValue])
+        guard let first = row?["first"] as Int64?, let last = row?["last"] as Int64? else { return nil }
+        return first...last
     }
 
     private static func markOrphansDecoded(_ db: GRDB.Database, windows: [SessionWindow]) throws -> Int {
@@ -169,33 +214,36 @@ enum BleNormalizer {
 
     /// Named for the same reason as the undecoded queries: without its index this is a
     /// scan of the entire inbox, run inside the write transaction on every launch and
-    /// session end.
+    /// session end. The order is the index's own, so SQLite streams the rows; `ORDER BY
+    /// seq` alone made it sort the whole session, payloads included, in memory.
     static let windowFramesSQL = """
         SELECT seq, kind, received_at, payload, codec FROM ingest_inbox INDEXED BY idx_inbox_received
         WHERE source = ? AND received_at >= ? AND received_at <= ?
-        ORDER BY seq ASC
+        ORDER BY received_at ASC, seq ASC
         """
 
+    /// Streams the session's frames, so memory follows the readings found, not the bytes
+    /// read: a long recording's rows took about 70 MB held together.
     private static func normalize(_ db: GRDB.Database, window: SessionWindow) throws -> Stats {
         var stats = Stats()
-        let rows = try Row.fetchAll(
+        let rows = try Row.fetchCursor(
             db,
             sql: windowFramesSQL,
             arguments: [IngestInbox.Source.ble.rawValue, window.start, window.end]
         )
-        guard !rows.isEmpty else { return stats }
-
+        let metadataKind = Ble.unknown0007CharacteristicUUID.uuidString
         let reassembler = FrameReassembler()
         var heartRate: [Sample] = []
-        var seqs: [Int64] = []
+        var beatIntervals: [Int64: [Int]] = [:]
+        var rowCount = 0
 
-        for row in rows {
-            seqs.append(row["seq"])
+        while let row = try rows.next() {
+            rowCount += 1
             let kind: String = row["kind"]
             // fd4b0007 carries CBOR device metadata, not envelope-framed sensor
             // data (docs/PROTOCOL-GEN5.md). Feeding it to the reassembler would
             // corrupt the buffer with bytes that were never a frame.
-            guard kind != Ble.unknown0007CharacteristicUUID.uuidString else { continue }
+            guard kind != metadataKind else { continue }
 
             let receivedAt: Int64 = row["received_at"]
             for frame in reassembler.feed(IngestInbox.payload(for: row)) {
@@ -206,10 +254,20 @@ enum BleNormalizer {
                 if let bpm = RealtimeHRDecoder.heartRateBpm(inner: frame.inner) {
                     heartRate.append(Sample(timestamp: receivedAt, value: Int64(bpm)))
                     stats.framesDecoded += 1
+                } else if let record = SensorRecordDecoder.decode(inner: frame.inner) {
+                    // Keyed by the record's own second, so one sent twice counts once.
+                    if !record.beatIntervals.isEmpty { beatIntervals[record.recordedAt] = record.beatIntervals }
+                    stats.framesDecoded += 1
                 } else {
                     stats.framesUnmapped += 1
                 }
             }
+        }
+        guard rowCount > 0 else { return stats }
+        stats.sessionsProcessed = 1
+
+        let beats = beatIntervals.sorted { $0.key < $1.key }.flatMap { second, intervals in
+            intervals.map { BeatVariability.Beat(recordedAt: second, milliseconds: $0) }
         }
 
         // Full rewrite rather than merge: this pass re-read the session's entire
@@ -228,24 +286,41 @@ enum BleNormalizer {
             stats.samplesWritten += heartRate.count
         }
 
-        try writeSessionMetrics(db, sessionID: window.id, heartRate: heartRate, stats: stats)
-
-        for seq in seqs {
-            try IngestInbox.markDecoded(db, seq: seq, decoderVersion: decoderVersion)
+        if !beats.isEmpty {
+            try ChunkStore.write(
+                db,
+                channel: Channel.beatInterval,
+                sessionID: window.id,
+                samples: beats.map { Sample(timestamp: $0.recordedAt, value: Int64($0.milliseconds)) },
+                nominalHz: nil
+            )
+            stats.samplesWritten += beats.count
         }
+
+        try writeSessionMetrics(
+            db, sessionID: window.id, heartRate: heartRate, variability: BeatVariability.summarize(beats), stats: stats
+        )
+
+        try db.execute(
+            sql: markWindowDecodedSQL,
+            arguments: [
+                Int64(Date().timeIntervalSince1970), decoderVersion,
+                IngestInbox.Source.ble.rawValue, window.start, window.end,
+            ]
+        )
         return stats
     }
 
-    /// Writes what this session can actually report. The HRV columns
-    /// (`rmssd_milli`, `sdnn_milli`, `pnn50_pct`, `dfa_alpha1`) are left NULL on
-    /// purpose: every one of them needs beat-to-beat RR intervals, and no
-    /// confirmed Gen 5 decoder produces those yet. `signal_quality` carries the
-    /// reason rather than leaving a caller to guess at an unexplained void —
-    /// docs/ARCHITECTURE.md: "absent input yields unavailable, not zero."
+    /// Writes what this session can actually report. `rmssd_milli` is NULL when the
+    /// session has too few clean beat intervals, and `sdnn_milli`, `pnn50_pct`,
+    /// `dfa_alpha1` and `respiratory_rate` always are: nothing has been checked against
+    /// a reference that would support them. docs/ARCHITECTURE.md: "absent input yields
+    /// unavailable, not zero."
     private static func writeSessionMetrics(
         _ db: GRDB.Database,
         sessionID: String,
         heartRate: [Sample],
+        variability: BeatVariability.Summary,
         stats: Stats
     ) throws {
         let values = heartRate.map(\.value)
@@ -265,8 +340,10 @@ enum BleNormalizer {
                  hr_mean, hr_min, hr_max, hr_sample_count,
                  decoded_frame_count, unmapped_frame_count, corrupt_frame_count,
                  algo_version, computed_at)
-            VALUES (?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
+                rmssd_milli = excluded.rmssd_milli,
+                rr_artifact_rejection_pct = excluded.rr_artifact_rejection_pct,
                 signal_quality = excluded.signal_quality,
                 hr_mean = excluded.hr_mean,
                 hr_min = excluded.hr_min,
@@ -279,7 +356,7 @@ enum BleNormalizer {
                 computed_at = excluded.computed_at
             """,
             arguments: [
-                sessionID, signalQuality,
+                sessionID, variability.rmssdMilliseconds, variability.rejectedFraction.map { $0 * 100 }, signalQuality,
                 mean, values.min(), values.max(), values.count,
                 stats.framesDecoded, stats.framesUnmapped, stats.framesCorrupt,
                 algoVersion, Int64(Date().timeIntervalSince1970),

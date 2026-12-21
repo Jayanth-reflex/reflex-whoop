@@ -16,20 +16,21 @@ struct SignalDetailsView: View {
                 .listRowBackground(Color.clear)
 
                 Section {
-                    LabeledContent("Packets received", value: recorder.frameCount.formatted())
-                    LabeledContent("Read as heart rate", value: recorder.heartRateReadingCount.formatted())
-                    LabeledContent("Not readable yet", value: max(recorder.validCrcFrameCount - recorder.heartRateReadingCount, 0).formatted())
-                    LabeledContent("Damaged", value: max(recorder.reassembledFrameCount - recorder.validCrcFrameCount, 0).formatted())
+                    LabeledContent("Packets received", value: recorder.signal.frameCount.formatted())
+                    LabeledContent("Read as heart rate", value: recorder.signal.heartRateReadingCount.formatted())
+                    LabeledContent("Read as beat timing", value: recorder.signal.sensorRecordCount.formatted())
+                    LabeledContent("Not readable yet", value: max(recorder.signal.validCrcFrameCount - recorder.signal.heartRateReadingCount - recorder.signal.sensorRecordCount, 0).formatted())
+                    LabeledContent("Damaged", value: max(recorder.signal.reassembledFrameCount - recorder.signal.validCrcFrameCount, 0).formatted())
                     if let difference = recorder.hrCrossCheckDiffBpm {
                         LabeledContent("R10 heart-rate cross-check", value: "\(difference.formatted(.number.sign(strategy: .always()))) bpm")
                     }
                 } header: {
                     SectionHeader(title: "This session")
                 } footer: {
-                    SectionFooter(text: "Heart rate is one of several signals the band sends, so a low share of readable packets is expected. It isn't a quality problem.")
+                    SectionFooter(text: "The band sends several signals, so some unreadable packets are expected. It isn't a quality problem.")
                 }
 
-                let packetTypes = recorder.packetTypeCounts.sortedByCount
+                let packetTypes = recorder.signal.packetTypeCounts.sortedByCount
                 if !packetTypes.isEmpty {
                     Section {
                         ForEach(packetTypes, id: \.packetType) { entry in

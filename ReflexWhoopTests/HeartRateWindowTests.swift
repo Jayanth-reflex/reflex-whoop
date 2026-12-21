@@ -19,12 +19,20 @@ final class HeartRateWindowTests: XCTestCase {
         XCTAssertEqual(window.readings.count, 2)
     }
 
+    func testKeepsAReadingOnlyOnceTheSpacingHasPassed() {
+        var window = HeartRateWindow(span: 600)
+        window.append(bpm: 60, at: at(0))
+        window.append(bpm: 70, at: at(4))
+        window.append(bpm: 80, at: at(5))
+        XCTAssertEqual(window.readings.map(\.bpm), [60, 80])
+    }
+
     func testRange() {
         var window = HeartRateWindow(span: 600)
         XCTAssertNil(window.bpmRange)
         window.append(bpm: 72, at: at(0))
-        window.append(bpm: 59, at: at(1))
-        window.append(bpm: 104, at: at(2))
+        window.append(bpm: 59, at: at(5))
+        window.append(bpm: 104, at: at(10))
         XCTAssertEqual(window.bpmRange, 59...104)
     }
 }

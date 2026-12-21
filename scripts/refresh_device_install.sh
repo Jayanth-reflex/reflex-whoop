@@ -41,7 +41,10 @@ readonly REFRESH_DAYS="${REFLEXWHOOP_REFRESH_DAYS:-5}"
 readonly KEEP_BACKUPS="${REFLEXWHOOP_KEEP_BACKUPS:-5}"
 readonly DB_FILE="reflexwhoop.sqlite"
 readonly PROFILE_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-readonly APP="$DERIVED_DATA/Build/Products/Debug-iphoneos/ReflexWhoop.app"
+# Release, because this is the build that runs all day. Unoptimized, the same work took
+# over six times the CPU.
+readonly CONFIGURATION=Release
+readonly APP="$DERIVED_DATA/Build/Products/$CONFIGURATION-iphoneos/ReflexWhoop.app"
 # An install must stay valid past the next scheduled refresh, with a day to spare.
 readonly MIN_VALID_SECONDS=$(( (REFRESH_DAYS + 1) * 86400 ))
 
@@ -106,7 +109,7 @@ PY
 
 bundle_id() {
   xcodebuild -project "$REPO/ReflexWhoop.xcodeproj" -scheme ReflexWhoop \
-    -configuration Debug -showBuildSettings 2>/dev/null \
+    -configuration "$CONFIGURATION" -showBuildSettings 2>/dev/null \
     | awk -F' = ' '/ PRODUCT_BUNDLE_IDENTIFIER = /{print $2; exit}'
 }
 
@@ -155,7 +158,7 @@ build_app() {
   xcodebuild build \
     -project "$REPO/ReflexWhoop.xcodeproj" \
     -scheme ReflexWhoop \
-    -configuration Debug \
+    -configuration "$CONFIGURATION" \
     -destination "generic/platform=iOS" \
     -derivedDataPath "$DERIVED_DATA" \
     -allowProvisioningUpdates \

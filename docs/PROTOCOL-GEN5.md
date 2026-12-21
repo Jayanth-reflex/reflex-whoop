@@ -15,8 +15,8 @@ captured from a worn band and kept in `ingest_inbox`.
 |---|---|
 | Service | `fd4b0001-cce1-4033-93ce-002d5875f58a` (Gen 5; Gen 4's `6108…` doesn't apply) |
 | Frames parsed with valid CRCs | 8,054 of 8,054, in the two sessions audited frame by frame |
-| Decoded | realtime heart rate (`0x28`, one byte), device metadata strings (`fd4b0007`) |
-| Not decoded | RR intervals, optical (R21), IMU, r22 |
+| Decoded | realtime heart rate (`0x28`, one byte), beat intervals (`0x2F` version 18), device metadata strings (`fd4b0007`) |
+| Not decoded | the rest of `0x2F`, optical (R21), IMU, r22 |
 | Commands the app can send | 8, all read-only or live-stream ([allowlist](#safety-rails)) |
 
 ## Safety rails
@@ -120,7 +120,7 @@ whole. R21 and r22 records are expected to fragment.
 | `0x24` | command response, and sometimes a carrier for firmware log text | confirmed as responses; see [session 4](#session-4-2026-09-07-firmware-log-strings) |
 | `0x28` | realtime compact heart rate, ~1 Hz | **confirmed, decoded** |
 | `0x2B` | R10 realtime raw (HR + IMU), per Gen 4 | never observed on Gen 5 |
-| `0x2F` | general sensor-record wrapper, used by the connect-time catch-up burst and the live stream alike | high |
+| `0x2F` | general sensor-record wrapper, used by the connect-time catch-up burst and the live stream alike | **confirmed, partly decoded** |
 | `0x30` | event | consistent with Gen 4; few samples |
 | `0x31` | sync marker | plausible from timing, not confirmed field by field |
 | `0x32` | plain-ASCII firmware debug log lines | confirmed |
@@ -143,6 +143,28 @@ inner[9..19]  varies      unmapped (likely signal quality, motion, skin contact)
 Physiologically plausible (65–95 bpm at rest and light activity) and stable across
 three sessions on different days. Not yet cross-checked against the official app's
 live heart rate.
+
+### `0x2F` version 18: sensor record (partly confirmed)
+
+112-byte inner payload, one per second of band time. Decoded by `SensorRecordDecoder`.
+The app never asks for these and never acknowledges them; they arrive when the band syncs
+with the official app, minutes late and in bursts, so the record's own time matters.
+
+```
+inner[0]      0x2F        packet_type
+inner[1]      0x12        layout version, 18
+inner[2]      0x80        constant
+inner[3..6]   u32 LE      sequence
+inner[7..10]  u32 LE      unix time, seconds
+inner[14]     u8          HEART RATE, bpm
+inner[15]     u8          number of beat intervals, 0-4
+inner[16..]   u16 LE each BEAT INTERVALS, ms
+```
+
+Confirmed on captured frames: the heart-rate byte agrees with 60000 ÷ interval, and HRV
+worked out from the intervals follows WHOOP's own from night to night
+([how closely](DECISIONS.md#hrv-from-the-band-is-its-own-figure)). Other bytes look like
+an accelerometer triple and raw sensor counts, but stay unread until confirmed.
 
 ### `fd4b0007`: device metadata (identified, not mapped)
 

@@ -88,7 +88,7 @@ failures, via `sync_log.error_kind`.
 
 - **Backfill** walks each collection's full history by cursor, checkpointed per page,
   so killing the app mid-backfill loses at most one page.
-- **Incremental** re-pulls a 7-day lookback, because WHOOP re-scores sleep and
+- **Incremental** re-pulls from 7 days before the last sync, because WHOOP re-scores sleep and
   recovery retroactively. Writes are `INSERT … ON CONFLICT DO UPDATE`, and
   `RecordDAO`'s content hash makes an unchanged record a comparison, not a write.
 - **Pending-score re-fetch** retries records WHOOP hadn't finished scoring
@@ -120,7 +120,7 @@ writes an end-time watermark so a session killed mid-recording still has a real 
 iOS can still suspend or terminate a background app, so recordings can have gaps.
 
 `BleNormalizer` turns a session's inbox rows into samples: reassemble, decode
-confirmed fields only (today: heart rate), write them through `ChunkStore`, and record
+confirmed fields only (today: heart rate and beat intervals), write them through `ChunkStore`, and record
 `session_metrics` with decode coverage (`decoded` / `unmapped` / `corrupt` frames and
 `signal_quality`). A collapsing decode ratio while frames keep arriving is the signal
 that a firmware update moved something. **Rebuild heart-rate history** in Archive
@@ -129,8 +129,9 @@ replays every session from the inbox after a decoder change.
 ## Storage
 
 SQLite through GRDB (`DatabasePool`, WAL) at `Documents/reflexwhoop.sqlite`, with
-`synchronous=NORMAL` and `mmap_size=256MB`. `DatabaseMaintenance` compacts the file in
-a `BGProcessingTask` while the phone charges; its first run switches an existing file
+`synchronous=NORMAL` and `mmap_size=32MB` per connection. In a `BGProcessingTask` while
+the phone charges, `DatabaseMaintenance` re-reads recordings an older decoder produced
+and compacts the file; its first run switches an existing file
 to `auto_vacuum=INCREMENTAL`, which only a full VACUUM can do. Documents is
 exposed in Files and Finder (`UIFileSharingEnabled`), which is also the export path.
 
@@ -180,7 +181,7 @@ Anything left of the neutral layer may know what WHOOP is. Nothing right of it m
   `recovery_score` and `day_strain` are WHOOP's own scores, carried because they're
   useful; anything that reads them must tolerate `NULL`, which a non-WHOOP source
   would leave.
-- **`ts_chunk` / `ts_rollup_minute`**: keyed by a neutral channel name, `"hr"`, not a
+- **`ts_chunk` / `ts_rollup_minute`**: keyed by a neutral channel name, `"hr"` or `"rr"`, not a
   packet type (`BleNormalizer.Channel`). A second heart-rate source writes `"hr"` too.
 - **`session_metrics`**: `hr_mean`, `rmssd_milli`, `signal_quality`; nothing implies
   a WHOOP band produced them.
@@ -244,9 +245,10 @@ reinstalling loses nothing, because sync is watermark-driven and backfills the g
   pressure, journal, Strain Coach, stress monitor.
 - **The band holds signal, not scores.** Recovery, strain and sleep stages are computed
   in WHOOP's cloud. Bluetooth complements the API; it doesn't replace it.
-- **One decoded channel.** Heart rate is confirmed; beat-to-beat RR, optical and IMU
-  records are not, so HRV from the band (rMSSD, SDNN, pNN50, DFA-α1) and the app's own
-  respiratory rate stay `NULL`.
+- **Two decoded channels.** Heart rate and beat intervals are confirmed, so a recording
+  has its own rMSSD. Beat intervals arrive only when the band syncs with the official
+  app, so some recordings have none. Optical and IMU records have never arrived; SDNN,
+  pNN50, DFA-α1 and the app's own respiratory rate stay `NULL`.
 - **The protocol is reverse-engineered.** A firmware update can break decoding. The
   inbox keeps the bytes; it doesn't keep the decoder working.
 - **The WHOOP client secret lives on the device**, in the Keychain, entered by the

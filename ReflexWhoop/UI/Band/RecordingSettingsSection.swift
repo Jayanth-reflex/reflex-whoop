@@ -8,12 +8,12 @@ struct RecordingSettingsSection: View {
     var body: some View {
         Section {
             Toggle("Keep recording", isOn: $keepRecording)
-            if let recorder, let startedAt = recorder.sessionStartedAt, recorder.heartRateReadingCount > 0 {
+            if let recorder, let startedAt = recorder.sessionStartedAt, recorder.signal.heartRateReadingCount > 0 {
                 LabeledContent("This session") {
-                    Text("\(startedAt, style: .relative) · \(recorder.heartRateReadingCount.formatted()) readings")
+                    Text("\(RecordingFormat.length(seconds: Date.now.timeIntervalSince(startedAt))) · \(recorder.signal.heartRateReadingCount.formatted()) readings")
                         .monospacedDigit()
                 }
-                if recorder.connectionState != .ready, let lastReading = recorder.recentHeartRate.readings.last {
+                if recorder.connectionState != .ready, let lastReading = recorder.signal.recentHeartRate.readings.last {
                     LabeledContent("Last heard from") {
                         Text(lastReading.time, format: .dateTime.hour().minute())
                     }

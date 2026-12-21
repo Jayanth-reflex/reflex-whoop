@@ -28,16 +28,15 @@ enum Crc {
     static func ieee32(_ bytes: some Sequence<UInt8>) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in bytes {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                if crc & 1 != 0 {
-                    crc = (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >>= 1
-                }
-            }
+            crc = (crc >> 8) ^ ieee32Table[Int((crc ^ UInt32(byte)) & 0xFF)]
         }
         return crc ^ 0xFFFF_FFFF
+    }
+
+    /// Eight bit-steps per entry, worked out once. Every payload byte the band sends
+    /// goes through this checksum, live and again when a session is read back.
+    private static let ieee32Table: [UInt32] = (0..<256).map { index in
+        (0..<8).reduce(UInt32(index)) { crc, _ in crc & 1 != 0 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
     }
 }
 

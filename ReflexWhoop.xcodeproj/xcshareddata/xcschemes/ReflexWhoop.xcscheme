@@ -14,7 +14,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "E703994E15DF2DD66BA61713C28CFC0D"
+               BlueprintIdentifier = "A38AC053C209DDFA37D4D9F3DEC7DF4C"
                BuildableName = "ReflexWhoop.app"
                BlueprintName = "ReflexWhoop"
                ReferencedContainer = "container:ReflexWhoop.xcodeproj">
@@ -30,7 +30,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "E703994E15DF2DD66BA61713C28CFC0D"
+            BlueprintIdentifier = "A38AC053C209DDFA37D4D9F3DEC7DF4C"
             BuildableName = "ReflexWhoop.app"
             BlueprintName = "ReflexWhoop"
             ReferencedContainer = "container:ReflexWhoop.xcodeproj">
@@ -41,7 +41,7 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "D95C89290698C50F2002E851DD569187"
+               BlueprintIdentifier = "B895F6A6C2BD6BE4BB33041D8BD2D433"
                BuildableName = "ReflexWhoopTests.xctest"
                BlueprintName = "ReflexWhoopTests"
                ReferencedContainer = "container:ReflexWhoop.xcodeproj">
@@ -63,7 +63,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "E703994E15DF2DD66BA61713C28CFC0D"
+            BlueprintIdentifier = "A38AC053C209DDFA37D4D9F3DEC7DF4C"
             BuildableName = "ReflexWhoop.app"
             BlueprintName = "ReflexWhoop"
             ReferencedContainer = "container:ReflexWhoop.xcodeproj">
@@ -80,7 +80,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "E703994E15DF2DD66BA61713C28CFC0D"
+            BlueprintIdentifier = "A38AC053C209DDFA37D4D9F3DEC7DF4C"
             BuildableName = "ReflexWhoop.app"
             BlueprintName = "ReflexWhoop"
             ReferencedContainer = "container:ReflexWhoop.xcodeproj">

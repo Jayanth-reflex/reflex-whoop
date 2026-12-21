@@ -155,7 +155,7 @@ heart rate from the band, export, and the MCP server.
 
 | | |
 |---|---|
-| Only heart rate is decoded from the band | Beat-to-beat intervals, optical and motion records aren't mapped, so there's no HRV or breathing rate from the band. → [what's confirmed](docs/PROTOCOL-GEN5.md#packet-types) |
+| The band gives heart rate and beat timing only | HRV from the band is stored and exported but not on a screen yet. Optical and motion records have never arrived, so there's no breathing rate. → [what's confirmed](docs/PROTOCOL-GEN5.md#packet-types) |
 | Readiness is hidden | The app's own readiness score leans on WHOOP's capped sleep-debt figure, so it stays off-screen. → [why](docs/DECISIONS.md#readiness-hidden-until-sleep-debt-is-rebuilt) |
 | No widgets, iCloud or HealthKit | They need capabilities a free Apple ID doesn't grant. |
 | Background recording can be cut short | iOS suspends and terminates background apps; the recording says so. |

@@ -138,6 +138,12 @@ final class AppContainer {
         continuousRecorder?.flushPendingFrames()
     }
 
+    /// Whether the app is visible. False until a scene says otherwise, because iOS can
+    /// launch the app in the background to deliver a Bluetooth event.
+    @MainActor @ObservationIgnored var isOnScreen = false {
+        didSet { continuousRecorder?.isOnScreen = isOnScreen }
+    }
+
     /// Why recording couldn't start the last time it was asked to.
     @MainActor private(set) var recordingStartError: String?
 
@@ -158,6 +164,7 @@ final class AppContainer {
         // shows the Bluetooth permission prompt: it appears when someone turns
         // recording on, never at a launch where recording is off.
         let recorder = SpikeRecorder(dbPool: database.dbPool)
+        recorder.isOnScreen = isOnScreen
         do {
             try recorder.startContinuousSession()
             continuousRecorder = recorder

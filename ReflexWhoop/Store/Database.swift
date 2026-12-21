@@ -25,7 +25,9 @@ final class Database: Sendable {
             // for the write volume BLE sessions generate.
             try db.execute(sql: "PRAGMA synchronous = NORMAL")
             try db.execute(sql: "PRAGMA temp_store = MEMORY")
-            try db.execute(sql: "PRAGMA mmap_size = 268435456") // 256 MB
+            // Per connection, and the pool opens several: 256 MB each let the whole
+            // archive be mapped, and counted as the app's memory, many times over.
+            try db.execute(sql: "PRAGMA mmap_size = 33554432") // 32 MB
         }
 
         dbPool = try DatabasePool(path: path, configuration: config)
@@ -57,9 +59,6 @@ final class Database: Sendable {
         }
     }
 
-    /// Periodic maintenance — call from a background task, not on every launch.
-    /// Incremental vacuum matters here because BLE chunk blobs churn: sessions get
-    /// re-encoded, old chunks deleted, and without periodic reclaiming the file only grows.
     /// Returns the file's free pages to the phone.
     ///
     /// SQLite applies `auto_vacuum` to an existing database only during a full VACUUM,
