@@ -36,7 +36,7 @@ actor WhoopClient {
     private let urlSession: URLSession
     private let maxRetries = 5
 
-    init(auth: WhoopAuth, rateLimiter: RateLimiter = RateLimiter(), urlSession: URLSession = .shared) {
+    init(auth: WhoopAuth, rateLimiter: RateLimiter = RateLimiter(), urlSession: URLSession = .whoop) {
         self.auth = auth
         self.rateLimiter = rateLimiter
         self.urlSession = urlSession

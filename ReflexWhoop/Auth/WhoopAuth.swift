@@ -45,7 +45,7 @@ actor WhoopAuth {
     /// Non-nil while a refresh is outstanding. See `refreshOnce()`.
     private var refreshInFlight: Task<Void, Error>?
 
-    init(urlSession: URLSession = .shared) {
+    init(urlSession: URLSession = .whoop) {
         self.urlSession = urlSession
     }
 

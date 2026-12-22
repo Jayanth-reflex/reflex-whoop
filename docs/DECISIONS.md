@@ -157,6 +157,12 @@ The dashboard lists six scopes and no `offline`. The app requests it in the auth
 URL anyway, and WHOOP returns a refresh token, so it's a request-time modifier rather
 than a per-app registration.
 
+### Responses are not cached
+
+`URLSession.shared` kept its own copy of each WHOOP response in `Library/Caches`: about 50
+files of health data the inbox already holds. `URLSession.whoop` has no cache, and
+`DatabaseMaintenance` clears what earlier builds left.
+
 ### Token requests use `client_secret_post`
 
 `WhoopAuth` sends `client_id` and `client_secret` in the form body rather than an

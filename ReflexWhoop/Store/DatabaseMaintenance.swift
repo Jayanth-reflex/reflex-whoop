@@ -43,6 +43,8 @@ enum DatabaseMaintenance {
     private static func handle(_ task: BGProcessingTask, database: Database) {
         schedule()
         let work = Task.detached(priority: .background) {
+            // Earlier builds let iOS cache WHOOP's responses here. See `URLSession.whoop`.
+            URLCache.shared.removeAllCachedResponses()
             do {
                 // Before compacting, which then reclaims the chunks this replaces.
                 try BleNormalizer.upgradeOutdated(database.dbPool)
